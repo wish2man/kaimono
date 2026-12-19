@@ -41,6 +41,35 @@
     background: linear-gradient(135deg, #FF6B6B, #FF8E53);
   }
   [hidden] { display: none !important; }
+
+  /* 音声入力の聞き取り画面（アプリの「まとめて追加」の🎤から開く） */
+  #voice {
+    position: fixed; inset: 0; z-index: 10; display: flex; align-items: flex-end; justify-content: center;
+    background: rgba(0,0,0,0.45);
+  }
+  #voice .sheet {
+    width: 100%; max-width: 480px; background: #fff; border-radius: 24px 24px 0 0;
+    padding: 22px 20px calc(20px + env(safe-area-inset-bottom)); display: flex; flex-direction: column;
+    align-items: center; gap: 14px; text-align: center;
+  }
+  #voice-mic {
+    width: 88px; height: 88px; border-radius: 50%; border: none; font-size: 40px; color: #fff;
+    background: linear-gradient(135deg, #FF6B6B, #FF8E53); box-shadow: 0 6px 20px rgba(255,107,107,0.45);
+  }
+  #voice.listening #voice-mic { animation: voicePulse 1.2s ease-in-out infinite; }
+  @keyframes voicePulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(255,107,107,0.55); }
+    50% { box-shadow: 0 0 0 18px rgba(255,107,107,0); }
+  }
+  #voice-status { font-size: 15px; font-weight: 900; color: #424242; }
+  #voice-text { min-height: 48px; font-size: 17px; font-weight: 700; color: #2D2D2D; line-height: 1.5; word-break: break-all; }
+  #voice-text:empty::before { content: "例：牛乳と卵2パックとパン"; color: #BDBDBD; }
+  #voice .row { display: flex; gap: 10px; width: 100%; }
+  #voice .row button {
+    flex: 1; padding: 14px; border-radius: 16px; border: none; font: inherit; font-size: 15px; font-weight: 900;
+  }
+  #voice-cancel { background: #F5F5F5; color: #616161; }
+  #voice-done { background: linear-gradient(135deg, #FF6B6B, #FF8E53); color: #fff; }
 </style>
 </head>
 <body>
@@ -59,6 +88,19 @@
 </form>
 
 <iframe id="app" title="かいもの帳" hidden></iframe>
+
+<!-- 音声入力の聞き取り画面。アプリ（Apps Script）の中ではマイクが使えないので、いちばん外側のこのページで聞き取る -->
+<div id="voice" hidden>
+  <div class="sheet" role="dialog" aria-label="音声で追加">
+    <div id="voice-status">お話しください</div>
+    <button id="voice-mic" type="button" aria-label="聞き取りを始める">🎤</button>
+    <div id="voice-text"></div>
+    <div class="row">
+      <button id="voice-cancel" type="button">やめる</button>
+      <button id="voice-done" type="button">追加する</button>
+    </div>
+  </div>
+</div>
 
 <script>
   // GAS ウェブアプリの URL は localStorage に保存する（このファイルは公開されるため直書きしない）。
@@ -129,6 +171,150 @@
   window.addEventListener("online", () => { if (!frame.src) load(); });
   window.addEventListener("hashchange", load);
   load();
+
+  // ===== 音声入力 =====
+  // アプリは Apps Script の枠（…-script.googleusercontent.com）の中で動いていて、そこではマイクが使えない
+  // （Google が用意した枠の allow に microphone が無い）。そこで、いちばん外側のこのページで聞き取り、文字にしてアプリへ渡す。
+  //   アプリ → ここ : { type:"kaimono:hello" }（音声入力が使えるか尋ねる）／{ type:"kaimono:voice-start" }（🎤が押された）
+  //   ここ → アプリ : { type:"kaimono:voice-ready", supported }／{ type:"kaimono:voice-result", text }
+  // 分ける・数量にするなどの処理はアプリ側（parseItemText）が行う。ここは聞き取った文をそのまま渡すだけ。
+  const APP_ORIGIN_RE = /^https:\/\/[a-z0-9-]+-script\.googleusercontent\.com$/;
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const voice = document.getElementById("voice");
+  const voiceStatus = document.getElementById("voice-status");
+  const voiceText = document.getElementById("voice-text");
+  const voiceMic = document.getElementById("voice-mic");
+
+  let rec = null;          // 聞き取り中の SpeechRecognition
+  let target = null;       // 結果を返すアプリの窓 { source, origin }
+  let heard = "";          // 確定した文（🎤を押し直したときは後ろにつなげる）
+  let failed = false;      // 今回の聞き取りでエラーが出たか
+  let startTimer = 0;
+
+  window.addEventListener("message", (e) => {
+    if (!APP_ORIGIN_RE.test(e.origin) || !e.data || typeof e.data !== "object" || !e.source) return;
+    if (e.data.type === "kaimono:hello") {
+      e.source.postMessage({ type: "kaimono:voice-ready", supported: !!Recognition }, e.origin);
+    } else if (e.data.type === "kaimono:voice-start" && Recognition) {
+      openVoice(e.source, e.origin);
+    }
+  });
+
+  function openVoice(source, origin) {
+    target = { source, origin };
+    heard = "";
+    voiceText.textContent = "";
+    voice.hidden = false;
+    startListening(false);
+  }
+
+  function closeVoice() {
+    stopRec(true);
+    voice.hidden = true;
+    target = null;
+  }
+
+  function stopRec(abort) {
+    clearTimeout(startTimer);
+    if (!rec) return;
+    const r = rec;
+    if (abort) { rec = null; r.onend = null; r.onerror = null; r.onresult = null; voice.classList.remove("listening"); }
+    try { abort ? r.abort() : r.stop(); } catch (e) {}
+  }
+
+  function sendAndClose() {
+    const text = heard.trim();
+    if (text && target) target.source.postMessage({ type: "kaimono:voice-result", text }, target.origin);
+    closeVoice();
+  }
+
+  // byTap … この画面の🎤を押して始めたか。アプリの🎤から来たときは、この画面ではまだ押されていないので、
+  // 端末によっては（iPhone など）始めさせてもらえない。そのときは「🎤をタップして」と案内する。
+  function startListening(byTap) {
+    if (rec) return;
+    failed = false;
+    let session = "";
+    const r = new Recognition();
+    r.lang = "ja-JP";
+    r.interimResults = true;
+    r.continuous = false;
+    r.maxAlternatives = 1;
+    r.onstart = () => {
+      clearTimeout(startTimer);
+      voice.classList.add("listening");
+      voiceStatus.textContent = "お話しください（話し終えると追加します）";
+    };
+    r.onresult = (ev) => {
+      let fin = "", mid = "";
+      for (let i = 0; i < ev.results.length; i++) {
+        const t = ev.results[i][0].transcript;
+        if (ev.results[i].isFinal) fin += t; else mid += t;
+      }
+      session = fin;
+      voiceText.textContent = joinHeard(heard, fin + mid);
+    };
+    r.onerror = (ev) => {
+      if (ev.error === "aborted") return;
+      failed = true;
+      voiceStatus.textContent = errorMessage(ev.error, byTap);
+    };
+    r.onend = () => {
+      clearTimeout(startTimer);
+      rec = null;
+      voice.classList.remove("listening");
+      heard = joinHeard(heard, session);
+      voiceText.textContent = heard;
+      if (!failed && heard.trim()) { sendAndClose(); return; }
+      if (!failed) voiceStatus.textContent = "聞き取れませんでした。🎤 をタップしてもう一度";
+    };
+    rec = r;
+    try {
+      r.start();
+    } catch (e) {
+      rec = null;
+      voiceStatus.textContent = "🎤 をタップして話してください";
+      return;
+    }
+    // 始まりも失敗も知らせてこない端末向け。少し待っても始まらなければ、タップで始めてもらう。
+    startTimer = setTimeout(() => {
+      if (rec === r && !voice.classList.contains("listening")) {
+        stopRec(true);
+        voiceStatus.textContent = "🎤 をタップして話してください";
+      }
+    }, 2500);
+  }
+
+  // 押し直して続けて話したとき、前の文と「、」でつなぐ（アプリ側で別の商品として分けられるように）
+  function joinHeard(a, b) {
+    a = a.trim(); b = b.trim();
+    return a && b ? a + "、" + b : a || b;
+  }
+
+  function errorMessage(code, byTap) {
+    switch (code) {
+      case "not-allowed":
+        return byTap ? "マイクが許可されていません。ブラウザの設定でこのサイトのマイクを許可してください"
+                     : "🎤 をタップして話してください";
+      case "service-not-allowed":
+        return "この端末では音声認識が使えません。キーボードのマイクをお使いください";
+      case "no-speech":
+        return "聞き取れませんでした。🎤 をタップしてもう一度";
+      case "audio-capture":
+        return "マイクが見つかりません";
+      case "network":
+        return "通信できないため聞き取れません。電波のある場所でお試しください";
+      default:
+        return "うまく聞き取れませんでした（" + code + "）。🎤 をタップしてもう一度";
+    }
+  }
+
+  voiceMic.addEventListener("click", () => { if (rec) stopRec(false); else startListening(true); });
+  document.getElementById("voice-done").addEventListener("click", () => {
+    if (rec) stopRec(false);   // 止めると onend で追加される
+    else sendAndClose();
+  });
+  document.getElementById("voice-cancel").addEventListener("click", closeVoice);
+  voice.addEventListener("click", (e) => { if (e.target === voice) closeVoice(); });
 
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("sw.js").catch(() => {});
