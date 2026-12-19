@@ -40,6 +40,10 @@
     padding: 15px; border-radius: 16px; border: none; font: inherit; font-size: 16px; font-weight: 900; color: #fff;
     background: linear-gradient(135deg, #FF6B6B, #FF8E53);
   }
+  #shell-ver {
+    position: fixed; left: 0; right: 0; bottom: calc(12px + env(safe-area-inset-bottom)); text-align: center;
+    font-size: 11px; font-weight: 700; color: #C9B8A8; pointer-events: none;
+  }
   [hidden] { display: none !important; }
 
   /* 音声入力の聞き取り画面（アプリの「まとめて追加」の🎤から開く） */
@@ -76,6 +80,9 @@
 <!-- iframe が描画されるまで後ろに見えている「よみこみ中」表示 -->
 <div id="msg"><div id="msg-text">🛒 よみこみ中…</div><button id="retry" hidden>再読み込み</button></div>
 
+<!-- 外枠のバージョン。よみこみ中・設定画面の下に小さく出す（アプリが表示されると iframe に隠れる） -->
+<div id="shell-ver"></div>
+
 <!-- 初回だけ出る設定画面。GAS の URL はこのページ（公開リポジトリ）には書かず、端末の中にだけ保存する -->
 <form id="setup" hidden>
   <div style="font-size:20px;font-weight:900">🛒 かいもの帳の設定</div>
@@ -105,6 +112,11 @@
 <script>
   // GAS ウェブアプリの URL は localStorage に保存する（このファイルは公開されるため直書きしない）。
   // 設定し直したいときは、アドレスの末尾に #setup を付けて開く。
+  // 外枠のバージョン。ファイルを変えて公開するたびに、sw.js の VERSION（kaimono-shell-vN）と同じ番号に上げる。
+  // アプリにも渡して、アプリの ⋯ メニューに「外枠 vN」と出してもらう。
+  const SHELL_VERSION = "v6";
+  document.getElementById("shell-ver").textContent = "かいもの帳 外枠 " + SHELL_VERSION;
+
   const KEY = "kaimono.gasUrl";
   const URL_RE = /^https:\/\/script\.google\.com\/(a\/[^/]+\/)?macros\/s\/[\w-]+\/exec$/;
 
@@ -176,7 +188,7 @@
   // アプリは Apps Script の枠（…-script.googleusercontent.com）の中で動いていて、そこではマイクが使えない
   // （Google が用意した枠の allow に microphone が無い）。そこで、いちばん外側のこのページで聞き取り、文字にしてアプリへ渡す。
   //   アプリ → ここ : { type:"kaimono:hello" }（音声入力が使えるか尋ねる）／{ type:"kaimono:voice-start" }（🎤が押された）
-  //   ここ → アプリ : { type:"kaimono:voice-ready", supported }／{ type:"kaimono:voice-result", text }
+  //   ここ → アプリ : { type:"kaimono:voice-ready", supported, shellVersion }／{ type:"kaimono:voice-result", text }
   // 分ける・数量にするなどの処理はアプリ側（parseItemText）が行う。ここは聞き取った文をそのまま渡すだけ。
   const APP_ORIGIN_RE = /^https:\/\/[a-z0-9-]+-script\.googleusercontent\.com$/;
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -194,7 +206,7 @@
   window.addEventListener("message", (e) => {
     if (!APP_ORIGIN_RE.test(e.origin) || !e.data || typeof e.data !== "object" || !e.source) return;
     if (e.data.type === "kaimono:hello") {
-      e.source.postMessage({ type: "kaimono:voice-ready", supported: !!Recognition }, e.origin);
+      e.source.postMessage({ type: "kaimono:voice-ready", supported: !!Recognition, shellVersion: SHELL_VERSION }, e.origin);
     } else if (e.data.type === "kaimono:voice-start" && Recognition) {
       openVoice(e.source, e.origin);
     }
